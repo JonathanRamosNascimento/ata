@@ -259,12 +259,36 @@ fn transcribe_file(
     if !Path::new(&settings.whisper_model).is_file() {
         return Err(format!("Modelo do Whisper não encontrado: {}", settings.whisper_model));
     }
-    match whisper(&bin, wav, settings, by_word, true, &mut progress) {
-        Ok(s) => Ok(s),
-        // Placa sem memória livre ou driver com problema: tenta de novo na CPU.
-        Err(gpu) => whisper(&bin, wav, settings, by_word, false, &mut progress)
-            .map_err(|cpu| if cpu == gpu { cpu } else { format!("{cpu}\n(na GPU: {gpu})") }),
+    // Placa sem memória livre ou driver com problema: tenta a padrão e, por fim, a CPU.
+    let mut attempts = vec![Some(0), None];
+    if let Some(device) = dedicated_gpu(&bin, wav).filter(|&d| d != 0) {
+        attempts.insert(0, Some(device));
     }
+    let mut errors: Vec<String> = vec![];
+    for device in attempts {
+        match whisper(&bin, wav, settings, by_word, device, &mut progress) {
+            Ok(s) => return Ok(s),
+            Err(e) if errors.contains(&e) => {}
+            Err(e) => errors.push(e),
+        }
+    }
+    errors.reverse();
+    Err(errors.join("\nAntes, na placa de vídeo: "))
+}
+
+/// Número da placa de vídeo dedicada, se houver. O whisper-cli usa a primeira
+/// da lista, que em notebooks costuma ser a integrada, bem mais lenta.
+fn dedicated_gpu(bin: &Path, wav: &Path) -> Option<u32> {
+    // Com um modelo vazio ele lista as placas e sai na hora
+    let out = Command::new(bin).args(["-m", "/dev/null", "-f"]).arg(wav).stdin(Stdio::null()).output().ok()?;
+    parse_dedicated_gpu(&String::from_utf8_lossy(&out.stderr))
+}
+
+/// `uma: 0` indica memória própria, ou seja, placa dedicada.
+fn parse_dedicated_gpu(log: &str) -> Option<u32> {
+    log.lines()
+        .filter(|l| l.contains("| uma: 0 |"))
+        .find_map(|l| l.strip_prefix("ggml_vulkan: ")?.split_once(" = ")?.0.trim().parse().ok())
 }
 
 fn whisper(
@@ -272,7 +296,7 @@ fn whisper(
     wav: &Path,
     settings: &Settings,
     by_word: bool,
-    gpu: bool,
+    device: Option<u32>,
     progress: &mut dyn FnMut(u32),
 ) -> Result<Vec<WhisperSeg>, String> {
     let out_base = wav.with_extension("whisper");
@@ -294,9 +318,10 @@ fn whisper(
     if !settings.vocabulary.trim().is_empty() {
         cmd.arg("--prompt").arg(settings.vocabulary.trim());
     }
-    if !gpu {
-        cmd.arg("-ng");
-    }
+    match device {
+        Some(d) => cmd.args(["-dev", &d.to_string()]),
+        None => cmd.arg("-ng"),
+    };
     crate::recorder::die_with_parent(&mut cmd);
     let mut child = cmd
         .stdin(Stdio::null())
@@ -425,6 +450,14 @@ mod tests {
         let l = "whisper_print_progress_callback: progress =  45%";
         assert_eq!(parse_progress(l), Some(45));
         assert_eq!(parse_progress("whisper_init: ok"), None);
+    }
+
+    #[test]
+    fn prefere_a_placa_dedicada() {
+        let intel = "ggml_vulkan: 0 = Intel(R) Graphics (ARL) (Intel open-source Mesa driver) | uma: 1 | fp16: 1";
+        let nvidia = "ggml_vulkan: 1 = NVIDIA GeForce RTX 5070 Laptop GPU (NVIDIA) | uma: 0 | fp16: 1";
+        assert_eq!(parse_dedicated_gpu(&format!("ggml_vulkan: Found 2 Vulkan devices:\n{intel}\n{nvidia}\n")), Some(1));
+        assert_eq!(parse_dedicated_gpu(intel), None);
     }
 
     #[test]
