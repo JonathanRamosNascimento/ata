@@ -1,9 +1,11 @@
 //! Tela de uma reunião: ata, transcrição e ações.
 
+mod transcript;
+
 use super::{clear, dates, page, status_label, text, Fail};
 use crate::db::MeetingDetail;
 use crate::engine::Engine;
-use crate::summarize::{turns, Summary};
+use crate::summarize::Summary;
 use crate::transcribe::Segment;
 use adw::prelude::*;
 use gtk::glib;
@@ -29,12 +31,16 @@ pub struct MeetingPage {
     switcher: adw::ViewSwitcher,
     summary: gtk::Box,
     transcript: gtk::Box,
+    lines: RefCell<Vec<transcript::Line>>,
+    /// Fala tocando agora: posição e número da reprodução
+    playing: Cell<Option<(usize, u64)>>,
     shown_summary: RefCell<Option<Summary>>,
     shown_segments: RefCell<Vec<Segment>>,
     actions: gtk::Box,
     redo_summary: gtk::Button,
     redo_transcript: gtk::Button,
     exported: gtk::Label,
+    has_audio: Cell<bool>,
 }
 
 fn vbox(spacing: i32) -> gtk::Box {
@@ -69,7 +75,7 @@ impl MeetingPage {
         body.append(&error_box);
 
         let summary = vbox(8);
-        let transcript = vbox(16);
+        let transcript = vbox(10);
         let tabs = adw::ViewStack::builder().vhomogeneous(false).build();
         tabs.add_titled_with_icon(&summary, Some("summary"), "Ata", "view-list-symbolic");
         tabs.add_titled_with_icon(&transcript, Some("transcript"), "Transcrição", "format-justify-left-symbolic");
@@ -118,12 +124,15 @@ impl MeetingPage {
             switcher,
             summary,
             transcript,
+            lines: RefCell::default(),
+            playing: Cell::new(None),
             shown_summary: RefCell::default(),
             shown_segments: RefCell::default(),
             actions,
             redo_summary,
             redo_transcript,
             exported,
+            has_audio: Cell::new(false),
         });
 
         let me = this.clone();
@@ -176,7 +185,10 @@ impl MeetingPage {
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
         let (me, id) = (self.clone(), self.id.get());
-        dialog.connect_response(Some("delete"), move |_, _| me.check(me.engine.delete(id)));
+        dialog.connect_response(Some("delete"), move |_, _| {
+            me.stop_playback();
+            me.check(me.engine.delete(id));
+        });
         dialog.present(Some(&self.root));
     }
 
@@ -222,7 +234,9 @@ impl MeetingPage {
             self.shown_summary.replace(m.summary.clone());
             self.fill_summary(m.summary.as_ref());
         }
-        if switched || *self.shown_segments.borrow() != m.segments {
+        // O áudio pode ter sido apagado desde a última vez
+        let same_audio = self.has_audio.replace(meeting.has_audio) == meeting.has_audio;
+        if switched || !same_audio || *self.shown_segments.borrow() != m.segments {
             self.shown_segments.replace(m.segments.clone());
             self.fill_transcript(&m.segments);
         }
@@ -289,28 +303,6 @@ impl MeetingPage {
             t.pontos.iter().for_each(|p| bullet(b, p));
         }
         list(b, "Em aberto", &s.duvidas);
-    }
-
-    fn fill_transcript(&self, segments: &[Segment]) {
-        clear(&self.transcript);
-        for t in turns(segments) {
-            let time = text(&dates::clock(t.start_ms as f64 / 1000.0), &["dim-label", "numeric", "caption"]);
-            time.set_width_request(56);
-            time.set_valign(gtk::Align::Start);
-            time.set_margin_top(2);
-            let speech = vbox(2);
-            speech.set_hexpand(true);
-            match t.speaker.as_str() {
-                "me" => speech.append(&text("Você", &["heading", "accent"])),
-                "others" => speech.append(&text("Outros", &["heading"])),
-                _ => {}
-            }
-            speech.append(&selectable(&t.text, &[]));
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            line.append(&time);
-            line.append(&speech);
-            self.transcript.append(&line);
-        }
     }
 }
 

@@ -12,8 +12,10 @@ hound = "3.5"
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 libc = "0.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
+rustfft = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tract-onnx = "0.23"
 ureq = { version = "3", default-features = false, features = ["json"] }
 
 [profile.release]

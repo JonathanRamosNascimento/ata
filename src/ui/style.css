@@ -2,3 +2,5 @@
 .meeting-title { font-size: 22px; font-weight: 700; }
 .lead { font-size: 1.12em; }
 .task-done { text-decoration: line-through; opacity: 0.6; }
+.speech-name { padding: 0 6px; margin-left: -6px; min-height: 22px; }
+.speech-play { padding: 0 6px; min-height: 22px; }

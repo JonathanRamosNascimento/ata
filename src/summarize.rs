@@ -4,7 +4,7 @@
 //! os modelos "cloud" do Ollama (que rodam em servidor remoto) são recusados.
 
 use crate::settings::Settings;
-use crate::transcribe::Segment;
+use crate::transcribe::{Segment, ME};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -39,6 +39,8 @@ pub struct Task {
 const RULES: &str = "Você escreve atas de reunião em português do Brasil, claras e diretas. \
 Recebe uma transcrição automática, que pode ter palavras erradas. \
 \"Eu\" é quem gravou a reunião; \"Outros\" são todos os demais participantes, sem distinção de quem é quem. \
+\"Voz 1\", \"Voz 2\" etc. são pessoas diferentes que ainda não foram identificadas. \
+Quando a fala traz um nome, é dessa pessoa: use o nome. \
 Falas sem rótulo vêm de um arquivo importado: não se sabe quem falou, então não use \"Eu\". \
 Use somente o que está no texto: não invente nomes, prazos, números nem decisões. \
 Uma sugestão que ninguém confirmou não é decisão. \
@@ -195,7 +197,7 @@ pub fn turns(segments: &[Segment]) -> Vec<Segment> {
     let mut turns: Vec<Segment> = vec![];
     for s in segments {
         match turns.last_mut() {
-            Some(t) if t.speaker == s.speaker && t.text.len() < 600 => {
+            Some(t) if t.same_person(s) && t.text.len() < 600 => {
                 t.text.push(' ');
                 t.text.push_str(&s.text);
                 t.end_ms = s.end_ms;
@@ -210,10 +212,10 @@ pub fn transcript_lines(segments: &[Segment]) -> Vec<String> {
     turns(segments)
         .iter()
         .map(|t| {
-            let who = match t.speaker.as_str() {
-                "me" => "Eu: ",
-                "others" => "Outros: ",
-                _ => "",
+            let who = match t.who().as_ref() {
+                "" => String::new(),
+                ME => "Eu: ".into(),
+                name => format!("{name}: "),
             };
             format!("[{}] {who}{}", clock(t.start_ms), t.text)
         })
@@ -304,6 +306,24 @@ mod tests {
         ] {
             assert!(base_url(&with_url(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn transcricao_usa_os_nomes() {
+        let seg = |speaker: &str, name: Option<&str>| Segment {
+            speaker: speaker.into(),
+            name: name.map(Into::into),
+            text: "oi".into(),
+            ..Default::default()
+        };
+        let lines = transcript_lines(&[
+            seg("others", Some("Ana")),
+            seg("others", Some("Ana")),
+            seg("others", None),
+            seg("others", Some(ME)),
+            seg("", None),
+        ]);
+        assert_eq!(lines, ["[00:00] Ana: oi oi", "[00:00] Outros: oi", "[00:00] Eu: oi", "[00:00] oi"]);
     }
 
     #[test]

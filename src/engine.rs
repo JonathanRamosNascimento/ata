@@ -2,9 +2,11 @@
 //! Não conhece a interface; avisa mudanças pelo canal de eventos.
 
 use crate::db::{Db, Meeting, MeetingDetail};
+use crate::player::Player;
 use crate::recorder::{self, Recording, Source};
 use crate::settings::Settings;
-use crate::{data_dir, export, import, summarize, transcribe};
+use crate::transcribe::Segment;
+use crate::{data_dir, export, import, summarize, transcribe, voices};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
@@ -16,6 +18,8 @@ pub enum Event {
     /// Algo mudou no banco ou na gravação
     Changed,
     Progress { id: i64, percent: u32 },
+    /// O trecho tocou até o fim, ou falhou
+    PlaybackEnded { token: u64, error: Option<String> },
     ShowWindow,
     Quit,
 }
@@ -49,6 +53,7 @@ pub struct Diagnostics {
 pub struct Engine {
     db: Mutex<Db>,
     recording: Mutex<Option<Recording>>,
+    player: Arc<Player>,
     jobs: mpsc::Sender<Job>,
     events: async_channel::Sender<Event>,
 }
@@ -88,7 +93,7 @@ impl Engine {
         db.recover()?;
 
         let (jobs, rx) = mpsc::channel();
-        let engine = Arc::new(Self { db: Mutex::new(db), recording: Mutex::new(None), jobs, events });
+        let engine = Arc::new(Self { db: Mutex::new(db), recording: Mutex::new(None), player: Arc::default(), jobs, events });
         let worker = engine.clone();
         std::thread::spawn(move || worker.work(rx));
         Ok(engine)
@@ -107,6 +112,8 @@ impl Engine {
         if let Some(r) = rec.as_ref() {
             return Ok(r.meeting_id);
         }
+        // Senão o trecho tocando entraria na gravação
+        self.player.stop();
         let id = self.db().create(epoch(SystemTime::now()), "recording")?;
         match Recording::start(id, &meeting_dir(id)) {
             Ok(r) => *rec = Some(r),
@@ -209,7 +216,9 @@ impl Engine {
                     self.db().set_duration(job.id, d)?;
                 }
             }
+            let old = segments;
             segments = transcribe::run(&meeting_dir(job.id), &settings, progress)?;
+            transcribe::keep_names(&mut segments, &old);
             self.db().set_segments(job.id, &segments)?;
         }
         if segments.is_empty() && meeting_dir(job.id).join(import::FILE_NAME).is_file() {
@@ -271,6 +280,49 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Diz quem falou nos trechos indicados; `None` apaga o nome.
+    pub fn set_name(&self, id: i64, indexes: &[usize], name: Option<&str>) -> R<()> {
+        let db = self.db();
+        let mut m = db.get(id)?.ok_or("Reunião não encontrada.")?;
+        // Durante o resumo pode: só a transcrição regrava as falas
+        if m.meeting.status != "summarizing" {
+            ensure_idle(&m.meeting)?;
+        }
+        for &i in indexes {
+            if let Some(s) = m.segments.get_mut(i) {
+                s.name = name.map(Into::into);
+            }
+        }
+        db.set_segments(id, &m.segments)
+    }
+
+    pub fn names(&self) -> R<Vec<String>> {
+        self.db().names()
+    }
+
+    fn audio_of(id: i64, segment: &Segment) -> PathBuf {
+        meeting_dir(id).join(match segment.speaker.as_str() {
+            "me" => Source::Mic.file_name(),
+            "others" => Source::System.file_name(),
+            _ => import::FILE_NAME,
+        })
+    }
+
+    pub fn can_play(&self, id: i64, segment: &Segment) -> bool {
+        Self::audio_of(id, segment).is_file()
+    }
+
+    pub fn play(&self, id: i64, segment: &Segment) -> u64 {
+        let events = self.events.clone();
+        self.player.play(Self::audio_of(id, segment), segment.start_ms, segment.end_ms, move |token, error| {
+            let _ = events.try_send(Event::PlaybackEnded { token, error });
+        })
+    }
+
+    pub fn stop_playback(&self) {
+        self.player.stop();
     }
 
     pub fn delete(&self, id: i64) -> R<()> {
@@ -348,6 +400,11 @@ impl Engine {
                 name: "Filtro de silêncio",
                 ok: transcribe::vad_model().is_some(),
                 detail: if transcribe::vad_model().is_some() { "Silero VAD".into() } else { missing("Opcional, reduz frases inventadas") },
+            },
+            Check {
+                name: "Separação de vozes",
+                ok: voices::models().is_some(),
+                detail: if voices::models().is_some() { "pyannote e CAM++".into() } else { missing("Opcional, separa quem fala") },
             },
             Check {
                 name: "Importar arquivos",

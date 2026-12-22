@@ -2,12 +2,14 @@ mod db;
 mod engine;
 mod export;
 mod import;
+mod player;
 mod recorder;
 mod settings;
 mod summarize;
 mod transcribe;
 mod tray;
 mod ui;
+mod voices;
 
 use adw::prelude::*;
 use engine::Engine;

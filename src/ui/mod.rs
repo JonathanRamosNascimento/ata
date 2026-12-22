@@ -345,6 +345,7 @@ impl Ui {
         let me = ui.clone();
         ui.window.connect_close_request(move |w| {
             me.meeting.commit_title();
+            me.meeting.stop_playback();
             if me.engine.busy() {
                 w.set_visible(false);
                 notify("A Ata continua trabalhando", "Abra o app de novo para voltar à janela.");
@@ -362,6 +363,12 @@ impl Ui {
                         me.refresh();
                     }
                     Event::Progress { id, percent } => me.set_progress(id, percent),
+                    Event::PlaybackEnded { token, error } => {
+                        me.meeting.playback_ended(token);
+                        if let Some(e) = error {
+                            me.fail(&e);
+                        }
+                    }
                     Event::ShowWindow => me.present(),
                     Event::Quit => {
                         me.meeting.commit_title();
@@ -389,7 +396,9 @@ impl Ui {
 
     fn go(self: &Rc<Self>, view: View) {
         self.meeting.commit_title();
-        self.view.set(view);
+        if self.view.replace(view) != view {
+            self.meeting.stop_playback();
+        }
         self.split.set_show_content(true);
         if view == View::Settings {
             match self.engine.settings() {

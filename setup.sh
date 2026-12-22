@@ -55,6 +55,27 @@ else
   echo "já baixado"
 fi
 
+step "Modelos que separam as vozes"
+# fetch <destino> <sha256> <url>: só instala se o conteúdo for o esperado
+fetch() {
+  curl -fL --retry 3 -o "$1.part" "$3"
+  echo "$2  $1.part" | sha256sum -c --quiet - || { rm -f "$1.part"; die "download corrompido: $3"; }
+  mv "$1.part" "$1"
+}
+voices="https://github.com/k2-fsa/sherpa-onnx/releases/download"
+if [ ! -s "$DATA/models/voice-segmentation.onnx" ]; then
+  fetch "$DATA/models/voice-segmentation.tar.bz2" 24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488 \
+    "$voices/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
+  tar -xjOf "$DATA/models/voice-segmentation.tar.bz2" \
+    sherpa-onnx-pyannote-segmentation-3-0/model.onnx > "$DATA/models/voice-segmentation.onnx.part"
+  mv "$DATA/models/voice-segmentation.onnx.part" "$DATA/models/voice-segmentation.onnx"
+  rm "$DATA/models/voice-segmentation.tar.bz2"
+fi
+if [ ! -s "$DATA/models/voice-embedding.onnx" ]; then
+  fetch "$DATA/models/voice-embedding.onnx" 53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b \
+    "$voices/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+fi
+
 step "Ollama e modelo de resumo ($OLLAMA_MODEL)"
 curl -fs http://127.0.0.1:11434/api/version >/dev/null 2>&1 || sudo systemctl enable --now ollama
 for _ in $(seq 20); do

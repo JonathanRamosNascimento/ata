@@ -163,6 +163,17 @@ impl Db {
         self.reindex(id)
     }
 
+    /// Nomes já usados nas falas, começando pelas reuniões mais recentes.
+    pub fn names(&self) -> R<Vec<String>> {
+        let sql = "SELECT json_extract(j.value, '$.name') AS name
+                   FROM (SELECT id, segments FROM meetings WHERE segments IS NOT NULL ORDER BY id DESC LIMIT 30) m,
+                        json_each(m.segments) j
+                   WHERE name IS NOT NULL GROUP BY name ORDER BY MAX(m.id) DESC, COUNT(*) DESC";
+        let mut st = self.0.prepare(sql).map_err(e)?;
+        let rows = st.query_map([], |r| r.get(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
     /// Grava a ata. Um título que a pessoa escreveu não é substituído.
     pub fn set_summary(&self, id: i64, summary: &Summary) -> R<()> {
         let json = serde_json::to_string(summary).map_err(e)?;
@@ -221,9 +232,12 @@ mod tests {
         let other = db.create(2, "recording").unwrap();
         db.set_segments(id, &[Segment {
             start_ms: 0, end_ms: 1, speaker: "me".into(), text: "Falamos da integração com a Jadlog".into(),
+            name: Some("Adriel".into()), ..Default::default()
         }]).unwrap();
         let hits = |q: &str| db.list(q).unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(hits("integracao jad"), [id]);
+        assert_eq!(hits("adriel"), [id]);
+        assert_eq!(db.names().unwrap(), ["Adriel"]);
         assert_eq!(hits(""), [other, id]);
         assert!(hits("\"OR* )").is_empty());
 
