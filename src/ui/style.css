@@ -1,0 +1,4 @@
+.timer { font-size: 56px; font-weight: 300; }
+.meeting-title { font-size: 22px; font-weight: 700; }
+.lead { font-size: 1.12em; }
+.task-done { text-decoration: line-through; opacity: 0.6; }

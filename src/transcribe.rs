@@ -1,0 +1,238 @@
+//! Transcrição com o `whisper-cli` do whisper.cpp, uma faixa por vez.
+
+use crate::recorder::Source;
+use crate::settings::Settings;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Segment {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// "me" (microfone), "others" (som do sistema) ou "" (arquivo importado, sem distinção)
+    pub speaker: String,
+    pub text: String,
+}
+
+#[derive(Deserialize)]
+struct WhisperOut {
+    transcription: Vec<WhisperSeg>,
+}
+#[derive(Deserialize)]
+struct WhisperSeg {
+    offsets: Offsets,
+    text: String,
+}
+#[derive(Deserialize)]
+struct Offsets {
+    from: i64,
+    to: i64,
+}
+
+pub fn whisper_bin() -> Option<PathBuf> {
+    let local = crate::data_dir().join("bin/whisper-cli");
+    if local.is_file() {
+        return Some(local);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|p| p.join("whisper-cli"))
+        .find(|p| p.is_file())
+}
+
+pub fn vad_model() -> Option<PathBuf> {
+    let p = crate::data_dir().join("models/silero-vad.bin");
+    p.is_file().then_some(p)
+}
+
+/// Transcreve as duas faixas e devolve a conversa em ordem cronológica.
+pub fn run(
+    dir: &Path,
+    settings: &Settings,
+    mut progress: impl FnMut(u32),
+) -> Result<Vec<Segment>, String> {
+    let label = |segs: Vec<WhisperSeg>, speaker: &str| -> Vec<Segment> {
+        segs.into_iter()
+            .map(|s| Segment {
+                start_ms: s.offsets.from,
+                end_ms: s.offsets.to,
+                speaker: speaker.into(),
+                text: s.text.trim().into(),
+            })
+            .filter(|s| !s.text.is_empty())
+            .collect()
+    };
+    let imported = dir.join(crate::import::FILE_NAME);
+    if imported.is_file() {
+        if is_silent(&imported)? {
+            return Ok(vec![]);
+        }
+        return Ok(label(transcribe_file(&imported, settings, progress)?, ""));
+    }
+
+    let mut mic = vec![];
+    let mut system = vec![];
+    for (i, source) in [Source::System, Source::Mic].into_iter().enumerate() {
+        let wav = dir.join(source.file_name());
+        if is_silent(&wav)? {
+            progress((i as u32 + 1) * 50);
+            continue;
+        }
+        let segs = transcribe_file(&wav, settings, |p| progress(i as u32 * 50 + p / 2))?;
+        match source {
+            Source::Mic => mic = label(segs, "me"),
+            Source::System => system = label(segs, "others"),
+        }
+    }
+    let mut all = drop_echo(mic, &system);
+    all.extend(system);
+    all.sort_by_key(|s| s.start_ms);
+    Ok(all)
+}
+
+fn is_silent(wav: &Path) -> Result<bool, String> {
+    let reader = hound::WavReader::open(wav)
+        .map_err(|e| format!("Não consegui abrir {}: {e}", wav.display()))?;
+    // ~ -50 dBFS: abaixo disso é só chiado
+    Ok(!reader.into_samples::<i16>().flatten().any(|s| s.unsigned_abs() > 100))
+}
+
+fn transcribe_file(
+    wav: &Path,
+    settings: &Settings,
+    mut progress: impl FnMut(u32),
+) -> Result<Vec<WhisperSeg>, String> {
+    let bin = whisper_bin().ok_or("whisper-cli não encontrado. Rode o ./setup.sh.")?;
+    if !Path::new(&settings.whisper_model).is_file() {
+        return Err(format!("Modelo do Whisper não encontrado: {}", settings.whisper_model));
+    }
+    match whisper(&bin, wav, settings, true, &mut progress) {
+        Ok(s) => Ok(s),
+        // Placa sem memória livre ou driver com problema: tenta de novo na CPU.
+        Err(gpu) => whisper(&bin, wav, settings, false, &mut progress)
+            .map_err(|cpu| if cpu == gpu { cpu } else { format!("{cpu}\n(na GPU: {gpu})") }),
+    }
+}
+
+fn whisper(
+    bin: &Path,
+    wav: &Path,
+    settings: &Settings,
+    gpu: bool,
+    progress: &mut dyn FnMut(u32),
+) -> Result<Vec<WhisperSeg>, String> {
+    let out_base = wav.with_extension("whisper");
+    let out_json = wav.with_extension("whisper.json");
+    let _ = std::fs::remove_file(&out_json);
+
+    let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 8));
+    let mut cmd = Command::new(bin);
+    cmd.arg("-m").arg(&settings.whisper_model).arg("-f").arg(wav);
+    cmd.args(["-l", &settings.language, "-t", &threads.to_string()]);
+    // -mc limita o contexto herdado, o que evita o modelo travar repetindo frases
+    cmd.args(["-mc", "64", "-sns", "-pp", "-oj"]).arg("-of").arg(&out_base);
+    if let Some(vad) = vad_model() {
+        cmd.arg("--vad").arg("-vm").arg(vad);
+    }
+    if !settings.vocabulary.trim().is_empty() {
+        cmd.arg("--prompt").arg(settings.vocabulary.trim());
+    }
+    if !gpu {
+        cmd.arg("-ng");
+    }
+    crate::recorder::die_with_parent(&mut cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Não consegui iniciar o whisper-cli: {e}"))?;
+
+    let mut tail: Vec<String> = vec![];
+    for line in BufReader::new(child.stderr.take().unwrap()).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line).trim().to_string();
+        if let Some(p) = parse_progress(&line) {
+            progress(p);
+        } else if !line.is_empty() {
+            tail.push(line);
+            if tail.len() > 4 {
+                tail.remove(0);
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("O whisper-cli falhou ({status}): {}", tail.join(" / ")));
+    }
+    let raw = std::fs::read(&out_json)
+        .map_err(|_| format!("O whisper-cli não gerou resultado: {}", tail.join(" / ")))?;
+    let _ = std::fs::remove_file(&out_json);
+    // Um caractere cortado entre tokens pode gerar UTF-8 inválido no JSON.
+    let out: WhisperOut = serde_json::from_str(&String::from_utf8_lossy(&raw))
+        .map_err(|e| format!("Resultado inesperado do whisper-cli: {e}"))?;
+    Ok(out.transcription)
+}
+
+fn parse_progress(line: &str) -> Option<u32> {
+    line.split_once("progress =")?.1.trim().trim_end_matches('%').trim().parse().ok()
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Sem fone, a voz dos outros vaza no microfone e apareceria duas vezes.
+/// Descarta o trecho do microfone quando quase todas as palavras dele também
+/// foram ditas pelos outros no mesmo momento.
+fn drop_echo(mic: Vec<Segment>, system: &[Segment]) -> Vec<Segment> {
+    mic.into_iter()
+        .filter(|m| {
+            let mine = words(&m.text);
+            if mine.len() < 4 {
+                return true;
+            }
+            let theirs: HashSet<String> = system
+                .iter()
+                .filter(|s| s.start_ms < m.end_ms + 1500 && s.end_ms + 1500 > m.start_ms)
+                .flat_map(|s| words(&s.text))
+                .collect();
+            let shared = mine.iter().filter(|w| theirs.contains(*w)).count();
+            (shared as f32) < 0.8 * mine.len() as f32
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(start: i64, end: i64, who: &str, text: &str) -> Segment {
+        Segment { start_ms: start, end_ms: end, speaker: who.into(), text: text.into() }
+    }
+
+    #[test]
+    fn le_progresso() {
+        let l = "whisper_print_progress_callback: progress =  45%";
+        assert_eq!(parse_progress(l), Some(45));
+        assert_eq!(parse_progress("whisper_init: ok"), None);
+    }
+
+    #[test]
+    fn descarta_so_o_eco() {
+        let sys = [seg(1000, 4000, "others", "A gente sobe o deploy na sexta de manhã.")];
+        let mic = vec![
+            seg(1200, 4100, "me", "a gente sobe o deploy na sexta de manhã"),
+            seg(1200, 4100, "me", "Prefiro deixar para segunda, sexta é arriscado"),
+            seg(60_000, 63_000, "me", "a gente sobe o deploy na sexta de manhã"),
+            seg(3000, 3500, "me", "na sexta"),
+        ];
+        let kept = drop_echo(mic, &sys);
+        assert_eq!(kept.iter().map(|s| s.start_ms).collect::<Vec<_>>(), [1200, 60_000, 3000]);
+        assert!(kept[0].text.starts_with("Prefiro"));
+    }
+}
