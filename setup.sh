@@ -23,6 +23,8 @@ if ! command -v ollama >/dev/null; then
   # A versão com CUDA é um download grande, mas é bem mais rápida em placa NVIDIA
   if [ -e /proc/driver/nvidia/version ]; then pkgs+=(ollama-cuda); else pkgs+=(ollama); fi
 fi
+# O cuDNN permite separar as vozes na placa; sem ele, a Ata usa a CPU
+if [ -e /proc/driver/nvidia/version ]; then pkgs+=(cuda cudnn); fi
 sudo pacman -S --needed "${pkgs[@]}"
 
 mkdir -p "$DATA/bin" "$DATA/models"

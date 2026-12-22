@@ -218,13 +218,11 @@ impl Engine {
             }
             let old = segments;
             let dir = meeting_dir(job.id);
-            let turns = match voices::models() {
-                Some(models) => {
-                    stage("separating")?;
-                    transcribe::find_voices(&dir, &models, progress)
-                }
-                None => vec![],
-            };
+            let mut turns = vec![];
+            if voices::models().is_some() {
+                stage("separating")?;
+                turns = transcribe::find_voices(&dir, progress);
+            }
             stage("transcribing")?;
             segments = transcribe::run(&dir, &settings, &turns, progress)?;
             transcribe::keep_names(&mut segments, &old);

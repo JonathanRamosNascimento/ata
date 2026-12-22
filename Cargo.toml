@@ -15,6 +15,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 rustfft = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tract-cuda = "0.23"
 tract-onnx = "0.23"
 ureq = { version = "3", default-features = false, features = ["json"] }
 

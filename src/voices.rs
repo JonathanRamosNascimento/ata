@@ -6,8 +6,14 @@
 //! 3. Vetores parecidos são agrupados: cada grupo é uma pessoa da reunião.
 
 use rustfft::{num_complex::Complex, FftPlanner};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+// Registra o CUDA entre os lugares onde o tract sabe rodar
+use tract_cuda as _;
 use tract_onnx::prelude::*;
 
 const RATE: usize = 16_000;
@@ -28,7 +34,7 @@ const SAME_VOICE: f32 = 0.5;
 const MIN_VOICE: usize = 3 * RATE;
 
 /// Intervalo em que uma voz fala. As vozes são numeradas por ordem de entrada.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Turn {
     pub start_ms: i64,
     pub end_ms: i64,
@@ -45,17 +51,50 @@ pub fn models() -> Option<(PathBuf, PathBuf)> {
     Some((model("voice-segmentation.onnx")?, model("voice-embedding.onnx")?))
 }
 
-type Plan = Arc<TypedRunnableModel>;
+/// Onde os modelos rodam
+#[derive(Clone, Copy, PartialEq)]
+enum Device {
+    Cpu,
+    /// Placa NVIDIA, com CUDA e cuDNN instalados
+    Cuda,
+}
 
-fn load(path: &Path, shape: &[usize]) -> TractResult<Plan> {
-    tract_onnx::onnx()
-        // Os tamanhos anotados no arquivo são genéricos e conflitam com o fixado aqui
-        .with_ignore_value_info(true)
-        .with_ignore_output_shapes(true)
-        .model_for_path(path)?
-        .with_input_fact(0, f32::fact(shape).into())?
-        .into_optimized()?
-        .into_runnable()
+/// Modelo com entrada de tamanho fixo, que recebe vários itens de uma vez
+struct Model {
+    plan: Box<dyn Runnable>,
+    batch: usize,
+    shape: [usize; 2],
+}
+
+impl Model {
+    fn load(path: &Path, shape: [usize; 2], device: Device, batch: usize) -> TractResult<Self> {
+        // Na CPU, o paralelismo vem de várias threads com um item cada
+        let (runtime, batch) = if device == Device::Cuda { ("cuda", batch) } else { ("default", 1) };
+        let model = tract_onnx::onnx()
+            // Os tamanhos anotados no arquivo são genéricos e conflitam com o fixado aqui
+            .with_ignore_value_info(true)
+            .with_ignore_output_shapes(true)
+            .model_for_path(path)?
+            .with_input_fact(0, f32::fact([batch, shape[0], shape[1]]).into())?
+            .into_typed()?
+            .into_decluttered()?;
+        let runtime = runtime_for_name(runtime)?.ok_or_else(|| TractError::msg("sem suporte a CUDA"))?;
+        Ok(Model { plan: runtime.prepare(model)?, batch, shape })
+    }
+
+    /// Uma resposta por item, na mesma ordem
+    fn run(&self, items: &[&[f32]]) -> TractResult<Vec<Vec<f32>>> {
+        let mut answers = vec![];
+        for items in items.chunks(self.batch) {
+            let mut input = items.concat();
+            input.resize(self.batch * self.shape[0] * self.shape[1], 0.0);
+            let input = Tensor::from_shape(&[self.batch, self.shape[0], self.shape[1]], &input)?;
+            let out = self.plan.run(tvec!(input.into()))?;
+            let out: Vec<f32> = out[0].to_plain_array_view::<f32>()?.iter().copied().collect();
+            answers.extend(out.chunks(out.len() / self.batch).take(items.len()).map(<[f32]>::to_vec));
+        }
+        Ok(answers)
+    }
 }
 
 /// Uma das vozes de uma janela
@@ -68,11 +107,54 @@ struct Piece {
     embedding: Vec<f32>,
 }
 
-pub fn separate(
-    wav: &Path,
-    (segmentation, embedding): &(PathBuf, PathBuf),
-    mut progress: impl FnMut(u32),
-) -> Result<Vec<Turn>, String> {
+/// Argumento com que o app se chama para separar as vozes na placa de vídeo
+pub const GPU_ARG: &str = "--separate-voices";
+
+/// Separa as vozes na placa NVIDIA, se der, ou na CPU.
+pub fn separate(wav: &Path, mut progress: impl FnMut(u32)) -> Result<Vec<Turn>, String> {
+    on_gpu(wav, &mut progress).or_else(|e| {
+        eprintln!("Vozes separadas na CPU: {e}");
+        separate_on(Device::Cpu, wav, progress)
+    })
+}
+
+/// Em um processo à parte: ao terminar, ele devolve a memória da placa e a deixa
+/// dormir, o que não aconteceria com o app aberto na bandeja.
+fn on_gpu(wav: &Path, progress: &mut dyn FnMut(u32)) -> Result<Vec<Turn>, String> {
+    // Vale mesmo que o arquivo do app tenha sido trocado por uma versão nova
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg(GPU_ARG).arg(wav).stdin(Stdio::null()).stdout(Stdio::piped());
+    crate::recorder::die_with_parent(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut turns = None;
+    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        if let Some(p) = line.strip_prefix("progress ").and_then(|p| p.parse().ok()) {
+            progress(p);
+        } else if let Some(t) = line.strip_prefix("turns ") {
+            turns = serde_json::from_str(t).ok();
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    turns.filter(|_| status.success()).ok_or_else(|| "a placa de vídeo não pôde ser usada".into())
+}
+
+/// O lado do processo à parte. Devolve o código de saída.
+pub fn gpu_process(wav: &Path) -> i32 {
+    let result = separate_on(Device::Cuda, wav, |p| println!("progress {p}"));
+    match result.and_then(|t| serde_json::to_string(&t).map_err(|e| e.to_string())) {
+        Ok(turns) => {
+            println!("turns {turns}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn separate_on(device: Device, wav: &Path, mut progress: impl FnMut(u32)) -> Result<Vec<Turn>, String> {
+    let (segmentation, embedding) = models().ok_or("Faltam os modelos de voz. Rode o ./setup.sh.")?;
     let audio: Vec<f32> = hound::WavReader::open(wav)
         .map_err(|e| format!("Não consegui abrir {}: {e}", wav.display()))?
         .into_samples::<i16>()
@@ -81,23 +163,29 @@ pub fn separate(
         .collect();
     let audio = audio.as_slice();
     let fail = |e: TractError| format!("Não consegui separar as vozes: {e:#}");
-    let segmentation = load(segmentation, &[1, 1, WINDOW]).map_err(fail)?;
-    let embedding = load(embedding, &[1, VOICE_FRAMES, MELS]).map_err(fail)?;
+    let segmentation = Model::load(&segmentation, [1, WINDOW], device, 16).map_err(fail)?;
+    let embedding = Model::load(&embedding, [VOICE_FRAMES, MELS], device, 32).map_err(fail)?;
     let mel = Mel::new();
 
     let windows = audio.len().saturating_sub(WINDOW).div_ceil(STEP) + 1;
-    let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 8));
+    let threads = match device {
+        Device::Cpu => std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 8)),
+        Device::Cuda => 1,
+    };
+    let batch = segmentation.batch;
     let next = AtomicUsize::new(0);
     let (done, finished) = std::sync::mpsc::channel();
-    let work = |done: std::sync::mpsc::Sender<()>| -> TractResult<Vec<Piece>> {
+    let work = |done: std::sync::mpsc::Sender<usize>| -> TractResult<Vec<Piece>> {
         let mut out = vec![];
         loop {
-            let w = next.fetch_add(1, Ordering::Relaxed);
-            if w >= windows {
+            let first = next.fetch_add(batch, Ordering::Relaxed);
+            if first >= windows {
                 return Ok(out);
             }
-            out.extend(listen(audio, w, &segmentation, &embedding, &mel)?);
-            let _ = done.send(());
+            let group = first..(first + batch).min(windows);
+            let count = group.len();
+            out.extend(listen(audio, group, &segmentation, &embedding, &mel)?);
+            let _ = done.send(count);
         }
     };
     let mut pieces = std::thread::scope(|s| {
@@ -108,8 +196,10 @@ pub fn separate(
             })
             .collect();
         drop(done);
-        for (n, ()) in finished.iter().enumerate() {
-            progress(((n + 1) * 100 / windows) as u32);
+        let mut heard = 0;
+        for count in finished {
+            heard += count;
+            progress((heard * 100 / windows) as u32);
         }
         running
             .into_iter()
@@ -127,58 +217,74 @@ pub fn separate(
     Ok(turns(&pieces, &voices, audio.len() / FRAME + 1))
 }
 
-/// Encontra as vozes de uma janela.
-fn listen(audio: &[f32], window: usize, segmentation: &Plan, embedding: &Plan, mel: &Mel) -> TractResult<Vec<Piece>> {
-    let start = window * STEP;
-    let mut chunk = audio[start.min(audio.len())..(start + WINDOW).min(audio.len())].to_vec();
-    chunk.resize(WINDOW, 0.0);
-    if chunk.iter().all(|s| s.abs() < 0.003) {
-        return Ok(vec![]);
+/// Encontra as vozes de cada janela.
+fn listen(
+    audio: &[f32],
+    windows: Range<usize>,
+    segmentation: &Model,
+    embedding: &Model,
+    mel: &Mel,
+) -> TractResult<Vec<Piece>> {
+    let mut chunks: Vec<(usize, Vec<f32>)> = vec![];
+    for window in windows {
+        let start = window * STEP;
+        let mut chunk = audio[start.min(audio.len())..(start + WINDOW).min(audio.len())].to_vec();
+        chunk.resize(WINDOW, 0.0);
+        if chunk.iter().any(|s| s.abs() >= 0.003) {
+            chunks.push((window, chunk));
+        }
     }
-    let input = Tensor::from_shape(&[1, 1, WINDOW], &chunk)?;
-    let out = segmentation.run(tvec!(input.into()))?;
-    let scores = out[0].to_plain_array_view::<f32>()?;
-    let scores: Vec<f32> = scores.iter().copied().collect();
-    let frames: Vec<&[usize]> = scores
-        .chunks(CLASSES.len())
-        .map(|f| CLASSES[(0..f.len()).max_by(|&a, &b| f[a].total_cmp(&f[b])).unwrap()])
-        .collect();
+    let scores = segmentation.run(&chunks.iter().map(|(_, c)| c.as_slice()).collect::<Vec<_>>())?;
 
     let mut pieces = vec![];
-    for voice in 0..3 {
-        let mut alone = vec![];
-        for (i, _) in frames.iter().enumerate().filter(|(_, f)| **f == [voice]) {
-            alone.extend_from_slice(&chunk[i * FRAME..((i + 1) * FRAME).min(WINDOW)]);
+    // Blocos de espectro de cada voz, para o modelo de voz receber todos juntos
+    let mut blocks: Vec<Vec<f32>> = vec![];
+    let mut owners = vec![];
+    for ((window, chunk), scores) in chunks.iter().zip(scores) {
+        let frames: Vec<&[usize]> = scores
+            .chunks(CLASSES.len())
+            .map(|f| CLASSES[(0..f.len()).max_by(|&a, &b| f[a].total_cmp(&f[b])).unwrap()])
+            .collect();
+        for voice in 0..3 {
+            let mut alone = vec![];
+            for (i, _) in frames.iter().enumerate().filter(|(_, f)| **f == [voice]) {
+                alone.extend_from_slice(&chunk[i * FRAME..((i + 1) * FRAME).min(WINDOW)]);
+            }
+            if alone.len() < RATE / 4 {
+                continue;
+            }
+            for block in voice_blocks(&alone, mel) {
+                blocks.push(block);
+                owners.push(pieces.len());
+            }
+            pieces.push(Piece {
+                window: *window,
+                active: frames.iter().map(|f| f.contains(&voice)).collect(),
+                alone: alone.len(),
+                embedding: vec![],
+            });
         }
-        if alone.len() < RATE / 4 {
-            continue;
-        }
-        pieces.push(Piece {
-            window,
-            active: frames.iter().map(|f| f.contains(&voice)).collect(),
-            alone: alone.len(),
-            embedding: embed(&alone, embedding, mel)?,
-        });
+    }
+    let vectors = embedding.run(&blocks.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+    for (owner, vector) in owners.into_iter().zip(vectors) {
+        add(&mut pieces[owner].embedding, &unit(vector));
+    }
+    for p in &mut pieces {
+        p.embedding = unit(std::mem::take(&mut p.embedding));
     }
     Ok(pieces)
 }
 
-fn embed(audio: &[f32], model: &Plan, mel: &Mel) -> TractResult<Vec<f32>> {
+/// O espectro da fala em blocos do tamanho que o modelo de voz espera.
+fn voice_blocks(audio: &[f32], mel: &Mel) -> Vec<Vec<f32>> {
     let mut features = mel.features(audio);
-    // O modelo espera um tamanho fixo: o que é curto se repete
+    // O tamanho é fixo: o que é curto se repete
     let real = features.len();
     let blocks = (real as f32 / VOICE_FRAMES as f32).round().max(1.0) as usize;
     for i in real..blocks * VOICE_FRAMES {
         features.push(features[i % real]);
     }
-    let mut sum: Vec<f32> = vec![];
-    for block in features.as_chunks::<VOICE_FRAMES>().0 {
-        let input = Tensor::from_shape(&[1, VOICE_FRAMES, MELS], block.as_flattened())?;
-        let out = model.run(tvec!(input.into()))?;
-        let v: Vec<f32> = out[0].to_plain_array_view::<f32>()?.iter().copied().collect();
-        add(&mut sum, &unit(v));
-    }
-    Ok(unit(sum))
+    features.as_chunks::<VOICE_FRAMES>().0.iter().map(|b| b.as_flattened().to_vec()).collect()
 }
 
 fn add(sum: &mut Vec<f32>, v: &[f32]) {

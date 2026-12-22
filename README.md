@@ -35,6 +35,9 @@ nome só a ela, às seguintes da mesma pessoa ou a todas. Depois, **Refazer resu
 A separação erra quando duas pessoas falam ao mesmo tempo ou têm vozes parecidas, e pode dividir uma pessoa em duas
 vozes: dê o mesmo nome às duas. Reuniões antigas ganham as vozes com **Transcrever de novo**.
 
+Com placa NVIDIA e os pacotes `cuda` e `cudnn`, a separação roda na placa; sem eles, na CPU, com o mesmo resultado. Na
+primeira vez, a placa leva cerca de um minuto se preparando, parada em 0%.
+
 - **Use fone.** Sem ele, a voz dos outros entra no seu microfone. O app descarta as repetições óbvias, não todas.
 - **O mudo do Meet não vale aqui.** O app continua ouvindo seu microfone; use "Pausar meu microfone".
 - **"Outros" é todo som do computador**, incluindo música e notificações.
@@ -62,7 +65,7 @@ cargo test
 | `src/recorder.rs` | Captura das duas faixas com `parec` |
 | `src/import.rs` | Converte arquivos importados com o `ffmpeg` |
 | `src/transcribe.rs` | Chama o `whisper-cli` e intercala as falas |
-| `src/voices.rs` | Separa as vozes com os modelos pyannote e CAM++, na CPU |
+| `src/voices.rs` | Separa as vozes com os modelos pyannote e CAM++, com CUDA ou na CPU |
 | `src/summarize.rs` | Prompts, divisão de reuniões longas e Ollama |
 | `src/db.rs` | SQLite e busca |
 | `src/engine.rs` | Gravação em curso, fila e diagnóstico; não conhece a interface |

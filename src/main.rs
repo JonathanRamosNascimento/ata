@@ -30,6 +30,10 @@ pub fn data_dir() -> PathBuf {
 }
 
 fn main() -> glib::ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == voices::GPU_ARG) {
+        std::process::exit(voices::gpu_process(&PathBuf::from(args.next().unwrap_or_default())));
+    }
     glib::set_application_name("Ata");
     let app = adw::Application::builder()
         .application_id(APP_ID)

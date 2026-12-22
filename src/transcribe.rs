@@ -116,10 +116,10 @@ pub fn vad_model() -> Option<PathBuf> {
 
 /// Descobre quando cada pessoa fala no som em que pode haver várias.
 /// Se falhar, a reunião ainda pode ser transcrita, só que sem as vozes.
-pub fn find_voices(dir: &Path, models: &(PathBuf, PathBuf), progress: impl FnMut(u32)) -> Vec<Turn> {
+pub fn find_voices(dir: &Path, progress: impl FnMut(u32)) -> Vec<Turn> {
     let imported = dir.join(crate::import::FILE_NAME);
     let wav = if imported.is_file() { imported } else { dir.join(Source::System.file_name()) };
-    voices::separate(&wav, models, progress).unwrap_or_else(|e| {
+    voices::separate(&wav, progress).unwrap_or_else(|e| {
         eprintln!("{e}");
         vec![]
     })
