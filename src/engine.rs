@@ -202,6 +202,7 @@ impl Engine {
         let Some(detail) = self.db().get(job.id)? else { return Ok(()) };
         let stage = |name: &str| -> R<()> {
             self.db().set_status(job.id, name, None)?;
+            self.send(Event::Progress { id: job.id, percent: 0 });
             self.send(Event::Changed);
             Ok(())
         };
@@ -209,7 +210,6 @@ impl Engine {
 
         let mut segments = detail.segments;
         if job.transcribe {
-            stage("transcribing")?;
             if detail.meeting.duration == 0.0 {
                 // O app caiu durante a gravação: a duração vem do próprio áudio.
                 if let Some(d) = recorder::wav_duration(&meeting_dir(job.id).join(Source::System.file_name())) {
@@ -217,7 +217,16 @@ impl Engine {
                 }
             }
             let old = segments;
-            segments = transcribe::run(&meeting_dir(job.id), &settings, progress)?;
+            let dir = meeting_dir(job.id);
+            let turns = match voices::models() {
+                Some(models) => {
+                    stage("separating")?;
+                    transcribe::find_voices(&dir, &models, progress)
+                }
+                None => vec![],
+            };
+            stage("transcribing")?;
+            segments = transcribe::run(&dir, &settings, &turns, progress)?;
             transcribe::keep_names(&mut segments, &old);
             self.db().set_segments(job.id, &segments)?;
         }

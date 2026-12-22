@@ -92,6 +92,7 @@ fn status_label(status: &str) -> &'static str {
         "recording" => "Gravando",
         "importing" => "Importando",
         "queued" => "Na fila",
+        "separating" => "Separando as vozes",
         "transcribing" => "Transcrevendo",
         "summarizing" => "Resumindo",
         "error" => "Precisa de atenção",

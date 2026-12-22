@@ -114,10 +114,22 @@ pub fn vad_model() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// Descobre quando cada pessoa fala no som em que pode haver várias.
+/// Se falhar, a reunião ainda pode ser transcrita, só que sem as vozes.
+pub fn find_voices(dir: &Path, models: &(PathBuf, PathBuf), progress: impl FnMut(u32)) -> Vec<Turn> {
+    let imported = dir.join(crate::import::FILE_NAME);
+    let wav = if imported.is_file() { imported } else { dir.join(Source::System.file_name()) };
+    voices::separate(&wav, models, progress).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        vec![]
+    })
+}
+
 /// Transcreve as duas faixas e devolve a conversa em ordem cronológica.
 pub fn run(
     dir: &Path,
     settings: &Settings,
+    turns: &[Turn],
     mut progress: impl FnMut(u32),
 ) -> Result<Vec<Segment>, String> {
     let label = |segs: Vec<WhisperSeg>, speaker: &str| -> Vec<Segment> {
@@ -132,19 +144,12 @@ pub fn run(
             .filter(|s| !s.text.is_empty())
             .collect()
     };
-    // Som em que pode haver várias pessoas: separa as vozes e corta as falas
-    // onde a pessoa muda. Sem os modelos de voz, fica como o Whisper cortou.
+    // Som em que pode haver várias pessoas: corta as falas onde a voz muda.
+    // Sem vozes separadas, fica como o Whisper cortou.
     let several = |wav: &Path, speaker: &str, progress: &mut dyn FnMut(u32)| -> Result<Vec<Segment>, String> {
-        let turns = match voices::models() {
-            Some(m) => voices::separate(wav, &m, |p| progress(p * 3 / 10)).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                vec![]
-            }),
-            None => vec![],
-        };
         let by_word = !turns.is_empty();
-        let segs = transcribe_file(wav, settings, by_word, |p| progress(30 + p * 7 / 10))?;
-        Ok(if by_word { split_by_voice(segs, &turns, speaker) } else { label(segs, speaker) })
+        let segs = transcribe_file(wav, settings, by_word, progress)?;
+        Ok(if by_word { split_by_voice(segs, turns, speaker) } else { label(segs, speaker) })
     };
     let imported = dir.join(crate::import::FILE_NAME);
     if imported.is_file() {
