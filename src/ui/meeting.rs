@@ -8,13 +8,14 @@ use crate::engine::Engine;
 use crate::summarize::Summary;
 use crate::transcribe::Segment;
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 pub struct MeetingPage {
-    pub root: gtk::ScrolledWindow,
+    pub root: gtk::Box,
+    scroller: gtk::ScrolledWindow,
     engine: Arc<Engine>,
     fail: Fail,
     id: Cell<i64>,
@@ -37,8 +38,8 @@ pub struct MeetingPage {
     shown_summary: RefCell<Option<Summary>>,
     shown_segments: RefCell<Vec<Segment>>,
     actions: gtk::Box,
-    redo_summary: gtk::Button,
-    redo_transcript: gtk::Button,
+    redo_summary: gio::SimpleAction,
+    redo_transcript: gio::SimpleAction,
     exported: gtk::Label,
     has_audio: Cell<bool>,
 }
@@ -49,6 +50,12 @@ fn vbox(spacing: i32) -> gtk::Box {
 
 impl MeetingPage {
     pub fn new(engine: &Arc<Engine>, fail: Fail) -> Rc<Self> {
+        // Título, abas e ações ficam fixos; só o conteúdo rola
+        let top = vbox(8);
+        top.set_margin_top(12);
+        top.set_margin_bottom(8);
+        top.set_margin_start(24);
+        top.set_margin_end(24);
         let body = vbox(12);
         let title = gtk::Entry::builder()
             .placeholder_text("Reunião sem título")
@@ -56,8 +63,8 @@ impl MeetingPage {
             .build();
         title.update_property(&[gtk::accessible::Property::Label("Título da reunião")]);
         let date = text("", &["dim-label"]);
-        body.append(&title);
-        body.append(&date);
+        top.append(&title);
+        top.append(&date);
 
         let progress_box = vbox(8);
         let progress_label = text("", &[]);
@@ -84,31 +91,52 @@ impl MeetingPage {
             .policy(adw::ViewSwitcherPolicy::Wide)
             .halign(gtk::Align::Start)
             .build();
-        body.append(&switcher);
         body.append(&tabs);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        actions.set_margin_top(24);
-        let button = |label: &str, class: &str| {
-            let b = gtk::Button::with_label(label);
-            if !class.is_empty() {
-                b.add_css_class(class);
-            }
-            actions.append(&b);
-            b
-        };
-        let export = button("Exportar em Markdown", "");
-        let redo_summary = button("Refazer resumo", "flat");
-        let redo_transcript = button("Transcrever de novo", "flat");
-        let delete = button("Excluir", "flat");
-        delete.add_css_class("error");
-        body.append(&actions);
+        actions.set_halign(gtk::Align::End);
+        actions.set_hexpand(true);
+        let export = gtk::Button::builder().label("Exportar").tooltip_text("Exportar em Markdown").build();
+        let redo = gio::Menu::new();
+        redo.append(Some("Refazer resumo"), Some("meeting.redo-summary"));
+        redo.append(Some("Transcrever de novo"), Some("meeting.redo-transcript"));
+        let remove = gio::Menu::new();
+        remove.append(Some("Excluir…"), Some("meeting.delete"));
+        let menu = gio::Menu::new();
+        menu.append_section(None, &redo);
+        menu.append_section(None, &remove);
+        let more = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("Mais ações")
+            .menu_model(&menu)
+            .css_classes(["flat"])
+            .build();
+        actions.append(&export);
+        actions.append(&more);
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        bar.append(&switcher);
+        bar.append(&actions);
+        top.append(&bar);
         let exported = text("", &["dim-label", "caption"]);
         exported.set_selectable(true);
-        body.append(&exported);
+        top.append(&exported);
+
+        let redo_summary = gio::SimpleAction::new("redo-summary", None);
+        let redo_transcript = gio::SimpleAction::new("redo-transcript", None);
+        let delete = gio::SimpleAction::new("delete", None);
+        let group = gio::SimpleActionGroup::new();
+        [&redo_summary, &redo_transcript, &delete].into_iter().for_each(|a| group.add_action(a));
+        let scroller = page(&body, 700);
+        body.set_margin_top(12);
+        scroller.set_vexpand(true);
+        let root = vbox(0);
+        root.insert_action_group("meeting", Some(&group));
+        root.append(&adw::Clamp::builder().maximum_size(700).tightening_threshold(700).child(&top).build());
+        root.append(&scroller);
 
         let this = Rc::new(Self {
-            root: page(&body, 700),
+            root,
+            scroller,
             engine: engine.clone(),
             fail,
             id: Cell::new(0),
@@ -148,9 +176,9 @@ impl MeetingPage {
             me.check(me.engine.reprocess(me.id.get(), no_text));
         });
         let me = this.clone();
-        this.redo_summary.connect_clicked(move |_| me.check(me.engine.reprocess(me.id.get(), false)));
+        this.redo_summary.connect_activate(move |_, _| me.check(me.engine.reprocess(me.id.get(), false)));
         let me = this.clone();
-        this.redo_transcript.connect_clicked(move |_| me.check(me.engine.reprocess(me.id.get(), true)));
+        this.redo_transcript.connect_activate(move |_, _| me.check(me.engine.reprocess(me.id.get(), true)));
         let me = this.clone();
         export.connect_clicked(move |_| {
             me.commit_title();
@@ -165,7 +193,7 @@ impl MeetingPage {
             }
         });
         let me = this.clone();
-        delete.connect_clicked(move |_| me.confirm_delete());
+        delete.connect_activate(move |_, _| me.confirm_delete());
         this
     }
 
@@ -215,7 +243,7 @@ impl MeetingPage {
         if switched {
             self.exported.set_visible(false);
             self.tabs.set_visible_child_name("summary");
-            self.root.vadjustment().set_value(0.0);
+            self.scroller.vadjustment().set_value(0.0);
         }
 
         let idle = meeting.idle();
@@ -227,8 +255,8 @@ impl MeetingPage {
         self.switcher.set_visible(has_content);
         self.tabs.set_visible(has_content);
         self.actions.set_visible(idle);
-        self.redo_summary.set_visible(!m.segments.is_empty());
-        self.redo_transcript.set_visible(meeting.has_audio);
+        self.redo_summary.set_enabled(!m.segments.is_empty());
+        self.redo_transcript.set_enabled(meeting.has_audio);
 
         if switched || *self.shown_summary.borrow() != m.summary {
             self.shown_summary.replace(m.summary.clone());
